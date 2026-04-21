@@ -91,7 +91,7 @@ private:
         return true;
     }
 
-public:
+    public:
 
     Vec get_v_next() {
         // Desired velocity towards target
@@ -133,21 +133,45 @@ public:
             desired = desired * 0.6;
         }
 
+        // Apply id-based bias if previously collided (to break symmetry)
+        auto last_cols = monitor->get_collision(id);
+        if (!last_cols.empty()) {
+            double bias = ((id % 2 == 0) ? 1 : -1) * (PI / 12.0);
+            desired = rot(desired, bias) * 0.8;
+        }
+
         // Try straight desired first
         if (safe_against_all(desired)) return desired;
 
-        // Sample alternative velocities by rotating and scaling
-        const double scales[] = {1.0, 0.8, 0.6, 0.4, 0.2};
-        const int angle_steps = 16; // 22.5 degrees step
+        // Sample alternative velocities by rotating and scaling, choose best by progress
+        double best_score = 1e300;
+        Vec best_v;
+        bool found = false;
+        const int angle_steps = 36; // 10 degrees
+        const double scales[] = {1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2};
         for (double sc : scales) {
-            for (int k = 1; k <= angle_steps; ++k) {
+            for (int k = 0; k < angle_steps; ++k) {
                 double ang = (2 * PI / angle_steps) * k;
-                Vec v1 = rot(desired, ang) * sc;
-                if (safe_against_all(v1)) return clamp_speed(v1, v_max);
-                Vec v2 = rot(desired, -ang) * sc;
-                if (safe_against_all(v2)) return clamp_speed(v2, v_max);
+                // Test both clockwise and counter-clockwise around desired with a small id-bias
+                for (int sgn = -1; sgn <= 1; sgn += 2) {
+                    double a = sgn * ang + ((id % 7) - 3) * (PI / 180.0 * 4.0); // small bias
+                    Vec cand = clamp_speed(rot(desired, a) * sc, v_max * 0.98);
+                    if (!safe_against_all(cand)) continue;
+                    // Prefer candidates that reduce distance more and stay close to desired direction
+                    Vec next_pos = pos_cur + cand * TIME_INTERVAL;
+                    double dist_next = (pos_tar - next_pos).norm();
+                    double dir_cost = 0.1 * std::abs(a); // small penalty for deviation
+                    double speed_cost = 0.01 * (desired.norm() - cand.norm());
+                    double score = dist_next + dir_cost + speed_cost;
+                    if (score < best_score) {
+                        best_score = score;
+                        best_v = cand;
+                        found = true;
+                    }
+                }
             }
         }
+        if (found) return best_v;
 
         // As last resort: stop
         return Vec();
