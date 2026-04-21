@@ -91,6 +91,41 @@ private:
         return true;
     }
 
+    // Clearance penalty at end-of-step; lower is better
+    double clearance_penalty(const Vec &my_v) const {
+        double pen = 0.0;
+        Vec pi1 = pos_cur + my_v * TIME_INTERVAL;
+        int n = monitor->get_robot_number();
+        for (int j = 0; j < n; ++j) {
+            if (j == id) continue;
+            Vec pj1 = monitor->get_pos_cur(j) + monitor->get_v_cur(j) * TIME_INTERVAL;
+            double rs = r + monitor->get_r(j);
+            double d = (pi1 - pj1).norm() - rs;
+            if (d < 0) return 1e9; // unsafe if used without safe check
+            pen += 1.0 / (d + 1e-3);
+        }
+        return pen;
+    }
+
+    // Time-to-collision penalty within the interval (approximate)
+    double ttc_penalty(const Vec &my_v) const {
+        double pen = 0.0;
+        int n = monitor->get_robot_number();
+        for (int j = 0; j < n; ++j) {
+            if (j == id) continue;
+            Vec dp = pos_cur - monitor->get_pos_cur(j);
+            Vec dv = my_v - monitor->get_v_cur(j);
+            double proj = dp.dot(dv);
+            double dv2 = dv.norm_sqr();
+            if (proj >= 0 || dv2 < 1e-12) continue;
+            double t = -proj / dv2; // time to closest approach
+            if (t >= 0 && t <= TIME_INTERVAL) {
+                pen += 1.0 / (t + 1e-3);
+            }
+        }
+        return pen;
+    }
+
     public:
 
     Vec get_v_next() {
@@ -106,6 +141,8 @@ private:
         double max_step_speed = dist / TIME_INTERVAL;
         double speed_cap = std::min(v_max * 0.95, max_step_speed);
         Vec desired = to_tar.normalize() * speed_cap;
+        // Smooth with current velocity to reduce oscillation
+        desired = clamp_speed(desired * 0.6 + v_cur * 0.4, v_max * 0.98);
 
         // Repulsion from nearby robots
         Vec repel;
@@ -117,9 +154,9 @@ private:
             double rs = r + monitor->get_r(j);
             double margin = rs + 0.5; // safety margin
             if (d < margin) {
-                // Yield to lower-id when very close
+                // Prefer slowing rather than full stop when yielding to lower-id
                 if (j < id && d < rs + 0.2) {
-                    return Vec();
+                    desired = desired * 0.5;
                 }
                 double w = (margin - d) / margin; // 0..1
                 repel += dp.normalize() * (w * v_max * 0.6);
@@ -143,34 +180,52 @@ private:
         // Try straight desired first
         if (safe_against_all(desired)) return desired;
 
-        // Sample alternative velocities by rotating and scaling, choose best by progress
-        double best_score = 1e300;
+        // Build candidate set: desired, current, stop, rotated, and tangents
         Vec best_v;
+        double best_score = 1e300;
         bool found = false;
-        const int angle_steps = 36; // 10 degrees
-        const double scales[] = {1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2};
-        for (double sc : scales) {
-            for (int k = 0; k < angle_steps; ++k) {
-                double ang = (2 * PI / angle_steps) * k;
-                // Test both clockwise and counter-clockwise around desired with a small id-bias
-                for (int sgn = -1; sgn <= 1; sgn += 2) {
-                    double a = sgn * ang + ((id % 7) - 3) * (PI / 180.0 * 4.0); // small bias
-                    Vec cand = clamp_speed(rot(desired, a) * sc, v_max * 0.98);
-                    if (!safe_against_all(cand)) continue;
-                    // Prefer candidates that reduce distance more and stay close to desired direction
-                    Vec next_pos = pos_cur + cand * TIME_INTERVAL;
-                    double dist_next = (pos_tar - next_pos).norm();
-                    double dir_cost = 0.1 * std::abs(a); // small penalty for deviation
-                    double speed_cost = 0.01 * (desired.norm() - cand.norm());
-                    double score = dist_next + dir_cost + speed_cost;
-                    if (score < best_score) {
-                        best_score = score;
-                        best_v = cand;
-                        found = true;
-                    }
-                }
+        auto consider = [&](const Vec &cand) {
+            Vec v = clamp_speed(cand, v_max * 0.98);
+            if (!safe_against_all(v)) return;
+            Vec next_pos = pos_cur + v * TIME_INTERVAL;
+            double dist_next = (pos_tar - next_pos).norm();
+            double cpen = clearance_penalty(v);
+            double tpen = ttc_penalty(v);
+            double dev = (v - desired).norm();
+            double score = dist_next + 1.5 * cpen + 0.3 * tpen + 0.02 * dev;
+            if (score < best_score) {
+                best_score = score;
+                best_v = v;
+                found = true;
+            }
+        };
+
+        consider(desired);
+        consider(v_cur);
+        consider(Vec());
+
+        const int angle_steps = 24; // 15 degrees
+        for (int k = 1; k <= angle_steps; ++k) {
+            double ang = (2 * PI / angle_steps) * k;
+            consider(rot(desired, ang));
+            consider(rot(desired, -ang));
+        }
+
+        // Tangent directions near neighbors
+        int nrb = monitor->get_robot_number();
+        for (int j = 0; j < nrb; ++j) {
+            if (j == id) continue;
+            Vec dp = pos_cur - monitor->get_pos_cur(j);
+            double d = dp.norm();
+            double rs = r + monitor->get_r(j);
+            if (d < rs + 2.0) {
+                Vec t1 = rot(dp.normalize(), PI / 2);
+                Vec t2 = rot(dp.normalize(), -PI / 2);
+                consider(t1 * (speed_cap * 0.7));
+                consider(t2 * (speed_cap * 0.7));
             }
         }
+
         if (found) return best_v;
 
         // As last resort: stop
