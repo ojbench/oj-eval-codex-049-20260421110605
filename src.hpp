@@ -37,6 +37,13 @@ private:
         return v * (vmax / n);
     }
 
+    // Proper rotation (counter-clockwise)
+    Vec rot(const Vec &v, double theta) const {
+        double c = std::cos(theta);
+        double s = std::sin(theta);
+        return Vec(v.x * c - v.y * s, v.x * s + v.y * c);
+    }
+
     // Simple time-to-collision check with another robot
     bool will_collide_with(const Vec &my_v, int other_id) const {
         if (other_id == id) return false;
@@ -64,7 +71,7 @@ private:
         }
 
         double t_proj = -project / dvn; // distance along dv direction until closest
-        double delta_r = r_i + r_j - EPSILON; // be conservative
+        double delta_r = r_i + r_j;
         double min_dis2;
         if (t_proj < dvn * TIME_INTERVAL) {
             min_dis2 = dp.norm_sqr() - (project * project) / (dvn * dvn);
@@ -72,7 +79,7 @@ private:
             Vec dp_end = dp + dv * TIME_INTERVAL;
             min_dis2 = dp_end.norm_sqr();
         }
-        return min_dis2 <= delta_r * delta_r;
+        return min_dis2 <= delta_r * delta_r - EPSILON;
     }
 
     bool safe_against_all(const Vec &my_v) const {
@@ -89,16 +96,41 @@ public:
     Vec get_v_next() {
         // Desired velocity towards target
         Vec to_tar = pos_tar - pos_cur;
+        double dist = to_tar.norm();
         // Stop if very close
-        if (to_tar.norm() <= 1e-6) {
+        if (dist <= EPSILON) {
             return Vec();
         }
 
-        Vec desired = clamp_speed(to_tar.normalize() * v_max, v_max);
+        // Aim speed to avoid overshoot and speeding margin
+        double max_step_speed = dist / TIME_INTERVAL;
+        double speed_cap = std::min(v_max * 0.95, max_step_speed);
+        Vec desired = to_tar.normalize() * speed_cap;
 
-        // If current warning suggests problem, slow down a bit
+        // Repulsion from nearby robots
+        Vec repel;
+        int n = monitor->get_robot_number();
+        for (int j = 0; j < n; ++j) {
+            if (j == id) continue;
+            Vec dp = pos_cur - monitor->get_pos_cur(j);
+            double d = dp.norm();
+            double rs = r + monitor->get_r(j);
+            double margin = rs + 0.5; // safety margin
+            if (d < margin) {
+                // Yield to lower-id when very close
+                if (j < id && d < rs + 0.2) {
+                    return Vec();
+                }
+                double w = (margin - d) / margin; // 0..1
+                repel += dp.normalize() * (w * v_max * 0.6);
+            }
+        }
+        desired += repel;
+        desired = clamp_speed(desired, v_max * 0.95);
+
+        // If current warning suggests problem, slow down a bit more
         if (monitor->get_warning()) {
-            desired = desired * 0.7;
+            desired = desired * 0.6;
         }
 
         // Try straight desired first
@@ -106,13 +138,13 @@ public:
 
         // Sample alternative velocities by rotating and scaling
         const double scales[] = {1.0, 0.8, 0.6, 0.4, 0.2};
-        const int angle_steps = 12; // 30 degrees step
+        const int angle_steps = 16; // 22.5 degrees step
         for (double sc : scales) {
             for (int k = 1; k <= angle_steps; ++k) {
                 double ang = (2 * PI / angle_steps) * k;
-                Vec v1 = desired.rotate(ang) * sc;
+                Vec v1 = rot(desired, ang) * sc;
                 if (safe_against_all(v1)) return clamp_speed(v1, v_max);
-                Vec v2 = desired.rotate(-ang) * sc;
+                Vec v2 = rot(desired, -ang) * sc;
                 if (safe_against_all(v2)) return clamp_speed(v2, v_max);
             }
         }
